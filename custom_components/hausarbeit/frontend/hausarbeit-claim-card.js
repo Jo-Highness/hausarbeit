@@ -18,14 +18,15 @@
 // hui-masonry-view / ha-card) is available, then read html/css from it.
 async function _haInit() {
   let LitElement;
-  for (let _i = 0; _i < 600 && !LitElement; _i++) {
+  for (let _i = 0; !LitElement; _i++) {
     for (const n of ["ha-panel-lovelace", "hui-masonry-view", "ha-card"]) {
       const el = customElements.get(n);
       const proto = el && Object.getPrototypeOf(el);
       if (proto && proto.prototype && typeof proto.prototype.html === "function") { LitElement = proto; break; }
     }
-    if (!LitElement) await new Promise((r) => setTimeout(r, 50));
+    if (!LitElement) await new Promise((r) => setTimeout(r, _i < 600 ? 50 : 1000));
   }
+  if (customElements.get("hausarbeit-claim-card")) return;
   const html = LitElement.prototype.html;
   const css = LitElement.prototype.css;
 
@@ -34,13 +35,18 @@ const WS_PERSONS = "hausarbeit/persons";
 const WS_TASKS = "hausarbeit/tasks";
 const WS_LOG_EXECUTION = "hausarbeit/log_execution";
 const WS_DELETE_EXECUTION = "hausarbeit/delete_execution";
+const WS_LOG = "hausarbeit/log";
 const WS_SUBSCRIBE = "hausarbeit/subscribe";
+
+// Kachel nach dem Eintragen so lange bestätigen und gegen Doppeltippen sperren.
+const CONFIRM_MS = 1500;
+const LOG_ROWS = 8;
 
 // --- Übersetzungen (kein Build/Import → Tabelle inline pro Karte) ---------- //
 const STRINGS = {
   de: {
     title_default: "Erledigt melden",
-    load_error: "Daten konnten nicht geladen werden.",
+    load_error: "Daten konnten nicht geladen werden. Neuer Versuch läuft von selbst.",
     select_person_first: "Bitte zuerst eine Person wählen.",
     logged: (task, pName) =>
       `${task}${pName ? " für " + pName : ""} eingetragen.`,
@@ -68,6 +74,16 @@ const STRINGS = {
     points: (n) => `${n} P`,
     undo_last: "Letzten Eintrag rückgängig machen",
     undo: "Rückgängig",
+    future_time: "Zeitpunkt liegt in der Zukunft.",
+    never_done: "noch nie erledigt",
+    recent: "Letzte Einträge",
+    no_recent: "Noch keine Einträge.",
+    delete: "Löschen",
+    delete_confirm: "Wirklich löschen?",
+    delete_named: (what) => `Eintrag löschen: ${what}`,
+    deleted: "Eintrag gelöscht.",
+    delete_failed: "Löschen fehlgeschlagen.",
+    ed_show_last_done: "Zuletzt erledigt anzeigen",
     ed_title: "Titel",
     ed_columns: "Spalten",
     ed_show_note: "Notizfeld anzeigen",
@@ -77,7 +93,7 @@ const STRINGS = {
   },
   en: {
     title_default: "Log a chore",
-    load_error: "Could not load data.",
+    load_error: "Could not load data. Retrying automatically.",
     select_person_first: "Please select a person first.",
     logged: (task, pName) => `${task}${pName ? " for " + pName : ""} logged.`,
     undone: "Entry undone.",
@@ -103,6 +119,16 @@ const STRINGS = {
     points: (n) => `${n} pt`,
     undo_last: "Undo last entry",
     undo: "Undo",
+    future_time: "The time is in the future.",
+    never_done: "never done",
+    recent: "Recent entries",
+    no_recent: "No entries yet.",
+    delete: "Delete",
+    delete_confirm: "Really delete?",
+    delete_named: (what) => `Delete entry: ${what}`,
+    deleted: "Entry deleted.",
+    delete_failed: "Could not delete the entry.",
+    ed_show_last_done: "Show when last done",
     ed_title: "Title",
     ed_columns: "Columns",
     ed_show_note: "Show note field",
@@ -112,7 +138,7 @@ const STRINGS = {
   },
   es: {
     title_default: "Registrar tarea",
-    load_error: "No se pudieron cargar los datos.",
+    load_error: "No se pudieron cargar los datos. Se reintentará automáticamente.",
     select_person_first: "Selecciona primero una persona.",
     logged: (task, pName) =>
       `${task}${pName ? " para " + pName : ""} registrada.`,
@@ -139,6 +165,16 @@ const STRINGS = {
     points: (n) => `${n} pt`,
     undo_last: "Deshacer última entrada",
     undo: "Deshacer",
+    future_time: "La hora está en el futuro.",
+    never_done: "nunca hecha",
+    recent: "Últimas entradas",
+    no_recent: "Aún no hay entradas.",
+    delete: "Eliminar",
+    delete_confirm: "¿Eliminar?",
+    delete_named: (what) => `Eliminar entrada: ${what}`,
+    deleted: "Entrada eliminada.",
+    delete_failed: "No se pudo eliminar la entrada.",
+    ed_show_last_done: "Mostrar última vez",
     ed_title: "Título",
     ed_columns: "Columnas",
     ed_show_note: "Mostrar campo de nota",
@@ -161,7 +197,168 @@ function translate(hass, key, args) {
   return typeof v === "function" ? v(...args) : v;
 }
 
-class HausarbeitClaimCard extends LitElement {
+// --- Datenabgleich (in allen drei Karten wortgleich halten, siehe Tests) ---- //
+// Lädt beim Einhängen, bei jeder Datenänderung und nach einer neuen Verbindung.
+// Ist Home Assistant noch nicht bereit (z. B. nach einem Neustart), wird von selbst
+// erneut versucht. Karten liefern _fetch() -> Rohdaten und _apply(rohdaten).
+const RETRY_MS = [2000, 5000, 10000, 30000];
+const liveData = (Base) =>
+  class extends Base {
+    static get properties() {
+      return { _error: { state: true }, _loading: { state: true } };
+    }
+
+    constructor() {
+      super();
+      this._error = null;
+      this._loading = true;
+      this._loaded = false;
+      this._live = null;
+      this._loadSeq = 0;
+    }
+
+    connectedCallback() {
+      super.connectedCallback();
+      this._startLive();
+    }
+
+    disconnectedCallback() {
+      super.disconnectedCallback();
+      this._stopLive();
+    }
+
+    _startLive() {
+      const conn = this._hass && this._hass.connection;
+      if (!conn || !this.isConnected) return;
+      if (this._live && this._live.conn === conn) return;
+      this._stopLive();
+      const live = { conn, unsub: null, tries: 0, run: 0 };
+      // Nach einer Unterbrechung ist das alte Abo hinfällig: neu abonnieren und laden.
+      live.onReady = () => {
+        live.unsub = null;
+        live.tries = 0;
+        this._sync(live);
+      };
+      if (conn.addEventListener) conn.addEventListener("ready", live.onReady);
+      this._live = live;
+      this._sync(live);
+    }
+
+    _stopLive() {
+      const live = this._live;
+      if (!live) return;
+      this._live = null;
+      clearTimeout(live.retry);
+      clearTimeout(live.reload);
+      if (live.conn.removeEventListener)
+        live.conn.removeEventListener("ready", live.onReady);
+      this._dropSub(live.unsub);
+    }
+
+    _dropSub(unsub) {
+      if (!unsub) return;
+      try {
+        Promise.resolve(unsub()).catch(() => {});
+      } catch (e) {
+        /* Verbindung schon weg */
+      }
+    }
+
+    async _sync(live = this._live) {
+      if (!live || this._live !== live) return;
+      clearTimeout(live.retry);
+      const run = ++live.run;
+      const ok = await Promise.all([this._attach(live, run), this._loadData()]);
+      if (this._live !== live || live.run !== run) return;
+      if (ok[0] && ok[1]) {
+        live.tries = 0;
+        return;
+      }
+      const wait = RETRY_MS[Math.min(live.tries++, RETRY_MS.length - 1)];
+      live.retry = setTimeout(() => this._sync(live), wait);
+    }
+
+    async _attach(live, run) {
+      if (live.unsub) return true;
+      try {
+        const unsub = await live.conn.subscribeMessage(
+          () => this._scheduleReload(),
+          { type: WS_SUBSCRIBE },
+          { resubscribe: false }
+        );
+        if (this._live !== live || live.run !== run || live.unsub) {
+          this._dropSub(unsub);
+          return true;
+        }
+        live.unsub = unsub;
+        return true;
+      } catch (err) {
+        return false;
+      }
+    }
+
+    // Mehrere Änderungen kurz sammeln, dann einmal neu laden.
+    _scheduleReload() {
+      const live = this._live;
+      if (!live || live.reload) return;
+      live.reload = setTimeout(() => {
+        live.reload = null;
+        this._sync(live);
+      }, 400);
+    }
+
+    async _loadData() {
+      if (!this._hass) return true;
+      const seq = ++this._loadSeq;
+      this._loading = true;
+      try {
+        const data = await this._fetch(this._hass.connection);
+        if (seq !== this._loadSeq) return true; // von neuerer Anfrage überholt
+        this._apply(data);
+        this._error = null;
+        this._loaded = true;
+        return true;
+      } catch (err) {
+        if (seq !== this._loadSeq) return true;
+        this._error = this._t("load_error");
+        return false;
+      } finally {
+        if (seq === this._loadSeq) this._loading = false;
+      }
+    }
+  };
+// --- Ende Datenabgleich ---------------------------------------------------- //
+
+function langOf(hass) {
+  return (
+    (hass && ((hass.locale && hass.locale.language) || hass.language)) ||
+    "de"
+  ).split("-")[0];
+}
+
+// "vor 2 Tagen", "gestern", "vor 3 Stunden" in der Sprache der angemeldeten Person.
+function relativeTime(lang, iso) {
+  const then = new Date(iso);
+  if (isNaN(then.getTime())) return "";
+  const rtf = new Intl.RelativeTimeFormat(lang, { numeric: "auto" });
+  const now = new Date();
+  const minutes = Math.round((then - now) / 60000);
+  if (Math.abs(minutes) < 60) return rtf.format(minutes, "minute");
+  const midnight = (d) => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+  const days = Math.round((midnight(then) - midnight(now)) / 86400000);
+  if (days === 0) return rtf.format(Math.round(minutes / 60), "hour");
+  if (Math.abs(days) < 14) return rtf.format(days, "day");
+  if (Math.abs(days) < 60) return rtf.format(Math.round(days / 7), "week");
+  return rtf.format(Math.round(days / 30), "month");
+}
+
+// Wert für <input type="datetime-local"> in Ortszeit.
+function localInputValue(date) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())}T${p(date.getHours())}:${p(date.getMinutes())}`;
+}
+
+class HausarbeitClaimCard extends liveData(LitElement) {
   static get properties() {
     return {
       hass: { attribute: false },
@@ -172,8 +369,11 @@ class HausarbeitClaimCard extends LitElement {
       _note: { state: true },
       _customTs: { state: true },
       _feedback: { state: true }, // {text, executionId} | null
-      _error: { state: true },
-      _loading: { state: true },
+      _busyTask: { state: true }, // Aufgabe, die gerade eingetragen wird
+      _doneTask: { state: true }, // gerade eingetragene Aufgabe (Bestätigung)
+      _log: { state: true },
+      _confirmId: { state: true }, // Löschen erst nach zweitem Antippen
+      _logOpen: { state: true },
     };
   }
 
@@ -185,16 +385,19 @@ class HausarbeitClaimCard extends LitElement {
     this._note = "";
     this._customTs = "";
     this._feedback = null;
-    this._error = null;
-    this._loading = true;
-    this._unsub = null;
-    this._loaded = false;
-    this._reloadTimer = null;
+    this._busyTask = null;
+    this._doneTask = null;
+    this._log = null;
+    this._logOpen = false;
+    this._preselected = false;
+    this._raw = null;
   }
 
   // --- Lovelace-Pflichtmethoden ------------------------------------------- //
   setConfig(config) {
     this._config = { ...config };
+    // Geänderte Filter sofort anwenden (Vorschau im Karteneditor).
+    if (this._raw) this._apply(this._raw);
   }
 
   static getStubConfig() {
@@ -209,14 +412,13 @@ class HausarbeitClaimCard extends LitElement {
     return 4;
   }
 
+  getGridOptions() {
+    return { columns: 12, min_columns: 6 };
+  }
+
   set hass(hass) {
-    const first = this._hass === undefined;
     this._hass = hass;
-    // WS-Daten nur einmal initial laden; danach nur bei subscribe-Event.
-    if (first && hass) {
-      this._subscribe();
-      this._loadData();
-    }
+    this._startLive();
   }
 
   get hass() {
@@ -227,99 +429,60 @@ class HausarbeitClaimCard extends LitElement {
     return translate(this._hass, key, args);
   }
 
-  connectedCallback() {
-    super.connectedCallback();
-    // Nach erneutem Einhängen ggf. Abo wiederherstellen.
-    if (this._hass && !this._unsub) {
-      this._subscribe();
-      if (!this._loaded) this._loadData();
+  // --- Daten --------------------------------------------------------------- //
+  async _fetch(conn) {
+    const [pRes, tRes] = await Promise.all([
+      conn.sendMessagePromise({ type: WS_PERSONS }),
+      conn.sendMessagePromise({ type: WS_TASKS }),
+      this._loadLog(conn),
+    ]);
+    return {
+      persons: (pRes && pRes.persons) || [],
+      tasks: (tRes && tRes.tasks) || [],
+    };
+  }
+
+  _apply(raw) {
+    this._raw = raw;
+    const pick = (items, ids) =>
+      Array.isArray(ids) && ids.length
+        ? items.filter((i) => ids.includes(i.id))
+        : items;
+    const persons = pick(raw.persons, this._config.persons);
+    this._persons = persons;
+    this._tasks = pick(raw.tasks, this._config.tasks).filter(
+      (t) => t.active !== false
+    );
+
+    if (persons.length === 1) {
+      this._selectedPerson = persons[0].id;
+    } else if (!persons.some((p) => p.id === this._selectedPerson)) {
+      this._selectedPerson = null;
+    }
+    // Einmalig die angemeldete Person vorwählen (Verknüpfung mit person.*).
+    if (!this._preselected && persons.length) {
+      this._preselected = true;
+      if (!this._selectedPerson) {
+        const me = persons.find((p) => this._isMe(p));
+        if (me) this._selectedPerson = me.id;
+      }
     }
   }
 
-  disconnectedCallback() {
-    super.disconnectedCallback();
-    this._cleanupSub();
-    if (this._reloadTimer) {
-      clearTimeout(this._reloadTimer);
-      this._reloadTimer = null;
-    }
+  _isMe(person) {
+    const hass = this._hass;
+    const st = person.ha_person_entity && hass.states[person.ha_person_entity];
+    return !!(st && hass.user && st.attributes.user_id === hass.user.id);
   }
 
-  // --- Push-Abo bei Datenänderung ----------------------------------------- //
-  async _subscribe() {
-    if (!this._hass || this._unsub) return;
+  // Die letzten Einträge nur laden, wenn der Abschnitt aufgeklappt ist.
+  async _loadLog(conn = this._hass.connection) {
+    if (!this._logOpen) return;
     try {
-      this._unsub = await this._hass.connection.subscribeMessage(
-        () => this._scheduleReload(),
-        { type: WS_SUBSCRIBE }
-      );
-    } catch (err) {
-      // Abo optional — Karte funktioniert auch ohne Push.
-      this._unsub = null;
-    }
-  }
-
-  _cleanupSub() {
-    if (this._unsub) {
-      try {
-        this._unsub();
-      } catch (e) {
-        /* ignore */
-      }
-      this._unsub = null;
-    }
-  }
-
-  // Throttle: bei mehreren Events kurz sammeln, dann einmal neu laden.
-  _scheduleReload() {
-    if (this._reloadTimer) return;
-    this._reloadTimer = setTimeout(() => {
-      this._reloadTimer = null;
-      this._loadData();
-    }, 400);
-  }
-
-  async _loadData() {
-    if (!this._hass) return;
-    this._loading = true;
-    try {
-      const [pRes, tRes] = await Promise.all([
-        this._hass.connection.sendMessagePromise({ type: WS_PERSONS }),
-        this._hass.connection.sendMessagePromise({ type: WS_TASKS }),
-      ]);
-      let persons = (pRes && pRes.persons) || [];
-      let tasks = (tRes && tRes.tasks) || [];
-
-      // Config-Filter anwenden.
-      if (Array.isArray(this._config.persons) && this._config.persons.length) {
-        const allow = new Set(this._config.persons);
-        persons = persons.filter((p) => allow.has(p.id));
-      }
-      if (Array.isArray(this._config.tasks) && this._config.tasks.length) {
-        const allow = new Set(this._config.tasks);
-        tasks = tasks.filter((t) => allow.has(t.id));
-      }
-      // Nur aktive Aufgaben.
-      tasks = tasks.filter((t) => t.active !== false);
-
-      this._persons = persons;
-      this._tasks = tasks;
-      this._error = null;
-      this._loaded = true;
-
-      // Auto-Select, wenn nur eine Person zur Verfügung steht.
-      if (persons.length === 1) {
-        this._selectedPerson = persons[0].id;
-      } else if (
-        this._selectedPerson &&
-        !persons.some((p) => p.id === this._selectedPerson)
-      ) {
-        this._selectedPerson = null;
-      }
+      const res = await conn.sendMessagePromise({ type: WS_LOG, limit: LOG_ROWS });
+      this._log = (res && res.executions) || [];
     } catch (err) {
       this._error = this._t("load_error");
-    } finally {
-      this._loading = false;
     }
   }
 
@@ -329,7 +492,8 @@ class HausarbeitClaimCard extends LitElement {
   }
 
   async _claim(task) {
-    if (!this._hass) return;
+    // Doppeltippen darf nicht doppelt zählen.
+    if (!this._hass || this._busyTask || this._doneTask === task.id) return;
     const personId = this._selectedPerson;
     if (!personId) {
       this._error = this._t("select_person_first");
@@ -347,8 +511,15 @@ class HausarbeitClaimCard extends LitElement {
     if (this._customTs) {
       // datetime-local liefert lokale Zeit ohne Zonensuffix; als ISO senden.
       const d = new Date(this._customTs);
-      if (!isNaN(d.getTime())) params.ts = d.toISOString();
+      if (!isNaN(d.getTime())) {
+        if (d > new Date()) {
+          this._error = this._t("future_time");
+          return;
+        }
+        params.ts = d.toISOString();
+      }
     }
+    this._busyTask = task.id;
     try {
       const res = await this._hass.connection.sendMessagePromise(params);
       const person = this._persons.find((p) => p.id === personId);
@@ -357,8 +528,13 @@ class HausarbeitClaimCard extends LitElement {
         text: this._t("logged", task.name, pName),
         executionId: res && res.execution_id,
       };
+      this._doneTask = task.id;
+      clearTimeout(this._doneTimer);
+      this._doneTimer = setTimeout(() => {
+        this._doneTask = null;
+      }, CONFIRM_MS);
       this._note = "";
-      this._customTs = "";  // Nachtrage-Zeitpunkt nach dem Loggen zurücksetzen
+      this._customTs = ""; // Nachtrage-Zeitpunkt nach dem Loggen zurücksetzen
       // Feedback nach einiger Zeit ausblenden.
       if (this._fbTimer) clearTimeout(this._fbTimer);
       this._fbTimer = setTimeout(() => {
@@ -366,6 +542,8 @@ class HausarbeitClaimCard extends LitElement {
       }, 8000);
     } catch (err) {
       this._error = this._t("log_failed");
+    } finally {
+      this._busyTask = null;
     }
   }
 
@@ -387,6 +565,43 @@ class HausarbeitClaimCard extends LitElement {
     }
   }
 
+  _canDelete(ex) {
+    const user = this._hass && this._hass.user;
+    return !!user && (user.is_admin || ex.user_id === user.id);
+  }
+
+  async _deleteEntry(ex) {
+    clearTimeout(this._confirmTimer);
+    if (this._confirmId !== ex.id) {
+      this._confirmId = ex.id;
+      this._confirmTimer = setTimeout(() => {
+        this._confirmId = null;
+      }, 4000);
+      return;
+    }
+    this._confirmId = null;
+    try {
+      await this._hass.connection.sendMessagePromise({
+        type: WS_DELETE_EXECUTION,
+        execution_id: ex.id,
+      });
+      this._error = null;
+      this._log = (this._log || []).filter((e) => e.id !== ex.id);
+      this._feedback = { text: this._t("deleted"), executionId: null };
+      if (this._fbTimer) clearTimeout(this._fbTimer);
+      this._fbTimer = setTimeout(() => {
+        this._feedback = null;
+      }, 4000);
+    } catch (err) {
+      this._error = this._t("delete_failed");
+    }
+  }
+
+  _toggleLog(ev) {
+    this._logOpen = ev.target.open;
+    if (this._logOpen) this._loadLog();
+  }
+
   // --- Render ------------------------------------------------------------- //
   render() {
     if (!this._config) return html``;
@@ -396,9 +611,11 @@ class HausarbeitClaimCard extends LitElement {
     return html`
       <ha-card .header=${title}>
         <div class="content">
-          ${this._loading && !this._loaded
-            ? html`<div class="hint">${this._t("loading")}</div>`
-            : this._renderBody(columns)}
+          ${this._loaded
+            ? this._renderBody(columns)
+            : this._error
+            ? ""
+            : html`<div class="hint">${this._t("loading")}</div>`}
           ${this._error
             ? html`<div class="error" role="alert" aria-live="assertive">
                 ${this._error}
@@ -457,7 +674,7 @@ class HausarbeitClaimCard extends LitElement {
       </div>
       <div
         class="tasks"
-        style="grid-template-columns: repeat(${columns}, 1fr);"
+        style="grid-template-columns: repeat(${columns}, minmax(0, 1fr));"
         role="group"
         aria-label=${this._t("log_task_group")}
       >
@@ -480,6 +697,7 @@ class HausarbeitClaimCard extends LitElement {
         <input
           type="datetime-local"
           .value=${this._customTs}
+          max=${localInputValue(new Date())}
           @input=${(e) => (this._customTs = e.target.value)}
           aria-label=${this._t("exec_time_label")}
         />
@@ -493,7 +711,54 @@ class HausarbeitClaimCard extends LitElement {
             </button>`
           : ""}
       </details>
+      <details class="recent" ?open=${this._logOpen} @toggle=${this._toggleLog}>
+        <summary>${this._t("recent")}</summary>
+        ${this._logOpen ? this._renderLog() : ""}
+      </details>
     `;
+  }
+
+  _renderLog() {
+    if (!this._log) return html`<div class="hint">${this._t("loading")}</div>`;
+    if (!this._log.length)
+      return html`<div class="hint">${this._t("no_recent")}</div>`;
+    const lang = langOf(this._hass);
+    const fmt = new Intl.DateTimeFormat(lang, {
+      weekday: "short",
+      day: "numeric",
+      month: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    return html`<ul>
+      ${this._log.map((ex) => {
+        const when = new Date(ex.ts);
+        const what = `${ex.task_name}, ${ex.person_name}`;
+        return html`<li>
+          <span class="entry">
+            <span>${ex.task_name}</span>
+            <span class="meta">
+              ${ex.person_name}, ${isNaN(when.getTime()) ? ex.ts : fmt.format(when)}
+              ${ex.note ? html`<br />${ex.note}` : ""}
+            </span>
+          </span>
+          ${this._canDelete(ex)
+            ? html`<button
+                class="delete ${this._confirmId === ex.id ? "confirm" : ""}"
+                title=${this._t("delete")}
+                aria-label=${this._confirmId === ex.id
+                  ? this._t("delete_confirm")
+                  : this._t("delete_named", what)}
+                @click=${() => this._deleteEntry(ex)}
+              >
+                ${this._confirmId === ex.id
+                  ? this._t("delete_confirm")
+                  : html`<ha-icon icon="mdi:delete-outline"></ha-icon>`}
+              </button>`
+            : ""}
+        </li>`;
+      })}
+    </ul>`;
   }
 
   _renderPersonChip(p) {
@@ -502,10 +767,9 @@ class HausarbeitClaimCard extends LitElement {
     return html`
       <button
         class="person-chip ${selected ? "selected" : ""}"
-        style=${selected ? `--chip-accent:${color};` : `--chip-accent:${color};`}
+        style=${`--chip-accent:${color};`}
         @click=${() => this._selectPerson(p.id)}
-        role="checkbox"
-        aria-checked=${selected ? "true" : "false"}
+        aria-pressed=${selected ? "true" : "false"}
         aria-label=${this._t("person_named", p.name)}
       >
         ${p.icon
@@ -518,18 +782,31 @@ class HausarbeitClaimCard extends LitElement {
 
   _renderTaskButton(t) {
     const disabled = !this._selectedPerson && this._persons.length > 1;
+    const done = this._doneTask === t.id;
+    const last = t.last_done;
+    const lastText = last
+      ? [relativeTime(langOf(this._hass), last.ts), last.person_name]
+          .filter(Boolean)
+          .join(", ")
+      : this._t("never_done");
     return html`
       <button
-        class="task-btn"
+        class="task-btn ${done ? "done" : ""}"
         ?disabled=${disabled}
+        aria-busy=${this._busyTask === t.id ? "true" : "false"}
         @click=${() => this._claim(t)}
         aria-label=${this._t("log_task_named", t.name)}
         title=${disabled ? this._t("select_person_first_short") : t.name}
       >
-        ${t.icon ? html`<ha-icon icon=${t.icon}></ha-icon>` : ""}
-        <span class="task-name">${t.name}</span>
+        ${done || t.icon
+          ? html`<ha-icon icon=${done ? "mdi:check-bold" : t.icon}></ha-icon>`
+          : ""}
+        <span class="task-name" lang=${langOf(this._hass)}>${t.name}</span>
         ${t.points && t.points !== 1
           ? html`<span class="pts">${this._t("points", t.points)}</span>`
+          : ""}
+        ${this._config.show_last_done !== false && last !== undefined
+          ? html`<span class="last">${lastText}</span>`
           : ""}
       </button>
     `;
@@ -560,7 +837,8 @@ class HausarbeitClaimCard extends LitElement {
         align-items: center;
         gap: 6px;
         padding: 6px 12px;
-        border-radius: 20px;
+        min-height: 44px;
+        border-radius: 22px;
         border: 2px solid var(--divider-color);
         background: var(--card-background-color);
         color: var(--primary-text-color);
@@ -622,7 +900,16 @@ class HausarbeitClaimCard extends LitElement {
         opacity: 0.5;
         cursor: not-allowed;
       }
+      .task-btn.done {
+        border-color: var(--success-color, var(--primary-color));
+      }
+      .task-btn.done ha-icon {
+        color: var(--success-color, var(--primary-color));
+      }
       .task-name {
+        max-width: 100%;
+        overflow-wrap: anywhere;
+        hyphens: auto;
         text-align: center;
         font-size: 0.9em;
         line-height: 1.15;
@@ -630,6 +917,71 @@ class HausarbeitClaimCard extends LitElement {
       .pts {
         font-size: 0.75em;
         color: var(--secondary-text-color);
+      }
+      .last {
+        max-width: 100%;
+        overflow-wrap: anywhere;
+        text-align: center;
+        font-size: 0.75em;
+        line-height: 1.2;
+        color: var(--secondary-text-color);
+      }
+      .recent {
+        margin-top: 12px;
+        color: var(--secondary-text-color);
+        font-size: 0.9em;
+      }
+      .recent summary {
+        cursor: pointer;
+      }
+      .recent ul {
+        list-style: none;
+        margin: 8px 0 0;
+        padding: 0;
+      }
+      .recent li {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 4px 0;
+        border-top: 1px solid var(--divider-color);
+      }
+      .recent .entry {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        overflow-wrap: anywhere;
+        color: var(--primary-text-color);
+      }
+      .recent .meta {
+        color: var(--secondary-text-color);
+        font-size: 0.9em;
+      }
+      .recent .delete {
+        flex: none;
+        width: 44px;
+        height: 44px;
+        border: none;
+        border-radius: 50%;
+        background: transparent;
+        color: var(--secondary-text-color);
+        cursor: pointer;
+      }
+      .recent .delete.confirm {
+        width: auto;
+        padding: 0 12px;
+        border: 1px solid var(--error-color);
+        border-radius: 22px;
+        color: var(--error-color);
+      }
+      .recent .delete:hover {
+        color: var(--error-color);
+      }
+      .recent .delete:focus-visible,
+      summary:focus-visible {
+        outline: 2px solid var(--primary-color);
+        outline-offset: 2px;
       }
       .note {
         margin-top: 12px;
@@ -769,6 +1121,15 @@ class HausarbeitClaimCardEditor extends LitElement {
             @change=${this._valueChanged}
           />
           ${this._t("ed_show_note")}
+        </label>
+        <label class="row">
+          <input
+            type="checkbox"
+            data-key="show_last_done"
+            .checked=${this._config.show_last_done !== false}
+            @change=${this._valueChanged}
+          />
+          ${this._t("ed_show_last_done")}
         </label>
         <p class="note">${this._t("ed_filter_hint")}</p>
       </div>

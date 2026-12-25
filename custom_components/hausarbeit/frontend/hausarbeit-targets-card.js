@@ -16,17 +16,19 @@
 // hui-masonry-view / ha-card) is available, then read html/css from it.
 async function _haInit() {
   let LitElement;
-  for (let _i = 0; _i < 600 && !LitElement; _i++) {
+  for (let _i = 0; !LitElement; _i++) {
     for (const n of ["ha-panel-lovelace", "hui-masonry-view", "ha-card"]) {
       const el = customElements.get(n);
       const proto = el && Object.getPrototypeOf(el);
       if (proto && proto.prototype && typeof proto.prototype.html === "function") { LitElement = proto; break; }
     }
-    if (!LitElement) await new Promise((r) => setTimeout(r, 50));
+    if (!LitElement) await new Promise((r) => setTimeout(r, _i < 600 ? 50 : 1000));
   }
+  if (customElements.get("hausarbeit-targets-card")) return;
   const html = LitElement.prototype.html;
   const css = LitElement.prototype.css;
 
+const WS_PERSONS = "hausarbeit/persons";
 const WS_TARGETS = "hausarbeit/targets";
 const WS_SUBSCRIBE = "hausarbeit/subscribe";
 
@@ -34,11 +36,12 @@ const WS_SUBSCRIBE = "hausarbeit/subscribe";
 const STRINGS = {
   de: {
     title_default: "Soll / Ist",
-    load_error: "Ziele konnten nicht geladen werden.",
+    load_error: "Ziele konnten nicht geladen werden. Neuer Versuch läuft von selbst.",
     loading: "Lade …",
     no_targets: (hasFilter) =>
       `Keine Ziele definiert${hasFilter ? " (für diesen Filter)" : ""}.`,
     period_day: "täglich",
+    today: "heute",
     period_week: "diese Woche",
     period_month: "diesen Monat",
     remaining: (n, period) => `noch ${n}× ${period}`,
@@ -54,16 +57,16 @@ const STRINGS = {
     ed_opt_daily: "Täglich",
     ed_opt_weekly: "Wöchentlich",
     ed_opt_monthly: "Monatlich",
-    ed_person_filter: "Personen-Filter (person_id)",
-    ed_person_placeholder: "z. B. per_1a2b3c4d",
+    ed_person_filter: "Person",
   },
   en: {
     title_default: "Target / Actual",
-    load_error: "Could not load targets.",
+    load_error: "Could not load targets. Retrying automatically.",
     loading: "Loading …",
     no_targets: (hasFilter) =>
       `No targets defined${hasFilter ? " (for this filter)" : ""}.`,
     period_day: "per day",
+    today: "today",
     period_week: "this week",
     period_month: "this month",
     remaining: (n, period) => `${n}× more ${period}`,
@@ -79,16 +82,16 @@ const STRINGS = {
     ed_opt_daily: "Daily",
     ed_opt_weekly: "Weekly",
     ed_opt_monthly: "Monthly",
-    ed_person_filter: "Person filter (person_id)",
-    ed_person_placeholder: "e.g. per_1a2b3c4d",
+    ed_person_filter: "Person",
   },
   es: {
     title_default: "Objetivo / Real",
-    load_error: "No se pudieron cargar los objetivos.",
+    load_error: "No se pudieron cargar los objetivos. Se reintentará automáticamente.",
     loading: "Cargando …",
     no_targets: (hasFilter) =>
       `No hay objetivos definidos${hasFilter ? " (para este filtro)" : ""}.`,
     period_day: "al día",
+    today: "hoy",
     period_week: "esta semana",
     period_month: "este mes",
     remaining: (n, period) => `${n}× más ${period}`,
@@ -104,13 +107,24 @@ const STRINGS = {
     ed_opt_daily: "Diario",
     ed_opt_weekly: "Semanal",
     ed_opt_monthly: "Mensual",
-    ed_person_filter: "Filtro de persona (person_id)",
-    ed_person_placeholder: "p. ej. per_1a2b3c4d",
+    ed_person_filter: "Persona",
   },
 };
 
 // Für die Datumsformatierung passende Locale je Sprache.
 const DATE_LOCALE = { de: "de-DE", en: "en-GB", es: "es-ES" };
+
+// Farbe nach Rückstand: "im Plan" (on_track) verlangt anteiliges Tempo ab der ersten
+// Sekunde der Periode. Als Warnung zählt hier erst eine ganze fehlende Erledigung.
+function targetColor(t, now = Date.now()) {
+  if (Number(t.rest) <= 0) return "var(--success-color)";
+  const start = Date.parse(t.period_start);
+  const end = Date.parse(t.period_end);
+  const elapsed = Math.max(0, Math.min(1, (now - start) / (end - start)));
+  if (t.on_track || t.ist >= Math.floor(t.count * elapsed + 1e-9))
+    return "var(--primary-color)";
+  return Number(t.percent) >= 50 ? "var(--warning-color)" : "var(--error-color)";
+}
 
 // Sprache aus HA ableiten (Fallback en → de) und Key nachschlagen.
 function langOf(hass) {
@@ -129,29 +143,157 @@ function translate(hass, key, args) {
   return typeof v === "function" ? v(...args) : v;
 }
 
-class HausarbeitTargetsCard extends LitElement {
+// --- Datenabgleich (in allen drei Karten wortgleich halten, siehe Tests) ---- //
+// Lädt beim Einhängen, bei jeder Datenänderung und nach einer neuen Verbindung.
+// Ist Home Assistant noch nicht bereit (z. B. nach einem Neustart), wird von selbst
+// erneut versucht. Karten liefern _fetch() -> Rohdaten und _apply(rohdaten).
+const RETRY_MS = [2000, 5000, 10000, 30000];
+const liveData = (Base) =>
+  class extends Base {
+    static get properties() {
+      return { _error: { state: true }, _loading: { state: true } };
+    }
+
+    constructor() {
+      super();
+      this._error = null;
+      this._loading = true;
+      this._loaded = false;
+      this._live = null;
+      this._loadSeq = 0;
+    }
+
+    connectedCallback() {
+      super.connectedCallback();
+      this._startLive();
+    }
+
+    disconnectedCallback() {
+      super.disconnectedCallback();
+      this._stopLive();
+    }
+
+    _startLive() {
+      const conn = this._hass && this._hass.connection;
+      if (!conn || !this.isConnected) return;
+      if (this._live && this._live.conn === conn) return;
+      this._stopLive();
+      const live = { conn, unsub: null, tries: 0, run: 0 };
+      // Nach einer Unterbrechung ist das alte Abo hinfällig: neu abonnieren und laden.
+      live.onReady = () => {
+        live.unsub = null;
+        live.tries = 0;
+        this._sync(live);
+      };
+      if (conn.addEventListener) conn.addEventListener("ready", live.onReady);
+      this._live = live;
+      this._sync(live);
+    }
+
+    _stopLive() {
+      const live = this._live;
+      if (!live) return;
+      this._live = null;
+      clearTimeout(live.retry);
+      clearTimeout(live.reload);
+      if (live.conn.removeEventListener)
+        live.conn.removeEventListener("ready", live.onReady);
+      this._dropSub(live.unsub);
+    }
+
+    _dropSub(unsub) {
+      if (!unsub) return;
+      try {
+        Promise.resolve(unsub()).catch(() => {});
+      } catch (e) {
+        /* Verbindung schon weg */
+      }
+    }
+
+    async _sync(live = this._live) {
+      if (!live || this._live !== live) return;
+      clearTimeout(live.retry);
+      const run = ++live.run;
+      const ok = await Promise.all([this._attach(live, run), this._loadData()]);
+      if (this._live !== live || live.run !== run) return;
+      if (ok[0] && ok[1]) {
+        live.tries = 0;
+        return;
+      }
+      const wait = RETRY_MS[Math.min(live.tries++, RETRY_MS.length - 1)];
+      live.retry = setTimeout(() => this._sync(live), wait);
+    }
+
+    async _attach(live, run) {
+      if (live.unsub) return true;
+      try {
+        const unsub = await live.conn.subscribeMessage(
+          () => this._scheduleReload(),
+          { type: WS_SUBSCRIBE },
+          { resubscribe: false }
+        );
+        if (this._live !== live || live.run !== run || live.unsub) {
+          this._dropSub(unsub);
+          return true;
+        }
+        live.unsub = unsub;
+        return true;
+      } catch (err) {
+        return false;
+      }
+    }
+
+    // Mehrere Änderungen kurz sammeln, dann einmal neu laden.
+    _scheduleReload() {
+      const live = this._live;
+      if (!live || live.reload) return;
+      live.reload = setTimeout(() => {
+        live.reload = null;
+        this._sync(live);
+      }, 400);
+    }
+
+    async _loadData() {
+      if (!this._hass) return true;
+      const seq = ++this._loadSeq;
+      this._loading = true;
+      try {
+        const data = await this._fetch(this._hass.connection);
+        if (seq !== this._loadSeq) return true; // von neuerer Anfrage überholt
+        this._apply(data);
+        this._error = null;
+        this._loaded = true;
+        return true;
+      } catch (err) {
+        if (seq !== this._loadSeq) return true;
+        this._error = this._t("load_error");
+        return false;
+      } finally {
+        if (seq === this._loadSeq) this._loading = false;
+      }
+    }
+  };
+// --- Ende Datenabgleich ---------------------------------------------------- //
+
+class HausarbeitTargetsCard extends liveData(LitElement) {
   static get properties() {
     return {
       hass: { attribute: false },
       _config: { state: true },
       _targets: { state: true },
-      _error: { state: true },
-      _loading: { state: true },
     };
   }
 
   constructor() {
     super();
     this._targets = [];
-    this._error = null;
-    this._loading = true;
-    this._unsub = null;
-    this._loaded = false;
-    this._reloadTimer = null;
+    this._raw = null;
   }
 
   setConfig(config) {
     this._config = { ...config };
+    // Geänderte Filter sofort anwenden (Vorschau im Karteneditor).
+    if (this._raw) this._apply(this._raw);
   }
 
   static getStubConfig() {
@@ -166,13 +308,13 @@ class HausarbeitTargetsCard extends LitElement {
     return 4;
   }
 
+  getGridOptions() {
+    return { columns: 12, min_columns: 6 };
+  }
+
   set hass(hass) {
-    const first = this._hass === undefined;
     this._hass = hass;
-    if (first && hass) {
-      this._subscribe();
-      this._loadData();
-    }
+    this._startLive();
   }
 
   get hass() {
@@ -190,76 +332,18 @@ class HausarbeitTargetsCard extends LitElement {
     return key ? this._t(key) : p || "";
   }
 
-  connectedCallback() {
-    super.connectedCallback();
-    if (this._hass && !this._unsub) {
-      this._subscribe();
-      if (!this._loaded) this._loadData();
-    }
+  async _fetch(conn) {
+    const res = await conn.sendMessagePromise({ type: WS_TARGETS });
+    return (res && res.targets) || [];
   }
 
-  disconnectedCallback() {
-    super.disconnectedCallback();
-    this._cleanupSub();
-    if (this._reloadTimer) {
-      clearTimeout(this._reloadTimer);
-      this._reloadTimer = null;
-    }
-  }
-
-  async _subscribe() {
-    if (!this._hass || this._unsub) return;
-    try {
-      this._unsub = await this._hass.connection.subscribeMessage(
-        () => this._scheduleReload(),
-        { type: WS_SUBSCRIBE }
-      );
-    } catch (err) {
-      this._unsub = null;
-    }
-  }
-
-  _cleanupSub() {
-    if (this._unsub) {
-      try {
-        this._unsub();
-      } catch (e) {
-        /* ignore */
-      }
-      this._unsub = null;
-    }
-  }
-
-  _scheduleReload() {
-    if (this._reloadTimer) return;
-    this._reloadTimer = setTimeout(() => {
-      this._reloadTimer = null;
-      this._loadData();
-    }, 400);
-  }
-
-  async _loadData() {
-    if (!this._hass) return;
-    this._loading = true;
-    try {
-      const res = await this._hass.connection.sendMessagePromise({
-        type: WS_TARGETS,
-      });
-      let targets = (res && res.targets) || [];
-      if (this._config.person) {
-        targets = targets.filter((t) => t.person_id === this._config.person);
-      }
-      if (this._config.period) {
-        targets = targets.filter((t) => t.period === this._config.period);
-      }
-      this._targets = targets;
-      this._error = null;
-      this._loaded = true;
-    } catch (err) {
-      this._error = this._t("load_error");
-    } finally {
-      this._loading = false;
-    }
+  _apply(raw) {
+    this._raw = raw;
+    const { person, period } = this._config;
+    this._targets = raw.filter(
+      (t) =>
+        (!person || t.person_id === person) && (!period || t.period === period)
+    );
   }
 
   // Gruppiert Targets nach Person (stabile Reihenfolge nach erstem Auftreten).
@@ -282,9 +366,12 @@ class HausarbeitTargetsCard extends LitElement {
         <div class="content">
           ${this._error
             ? html`<div class="error" role="alert">${this._error}</div>`
-            : this._loading && !this._loaded
-            ? html`<div class="hint">${this._t("loading")}</div>`
-            : this._renderBody()}
+            : ""}
+          ${this._loaded
+            ? this._renderBody()
+            : this._error
+            ? ""
+            : html`<div class="hint">${this._t("loading")}</div>`}
         </div>
       </ha-card>
     `;
@@ -312,11 +399,7 @@ class HausarbeitTargetsCard extends LitElement {
   _renderTarget(t) {
     const pct = Number(t.percent) || 0;
     const capped = Math.max(0, Math.min(100, pct));
-    // Farbe: grün wenn on_track, sonst je nach Fortschritt warnend/rot.
-    let color = "var(--success-color)";
-    if (!t.on_track) {
-      color = pct >= 50 ? "var(--warning-color)" : "var(--error-color)";
-    }
+    const color = targetColor(t);
     const periodLabel = this._period(t.period);
     const rest = Number(t.rest) || 0;
     return html`
@@ -346,10 +429,14 @@ class HausarbeitTargetsCard extends LitElement {
         <div class="target-foot">
           ${rest > 0
             ? html`<span class="rest" style="color:${color};"
-                >${this._t("remaining", rest, periodLabel)}</span
+                >${this._t(
+                  "remaining",
+                  rest,
+                  t.period === "day" ? this._t("today") : periodLabel
+                )}</span
               >`
             : html`<span class="rest done">${this._t("target_done")}</span>`}
-          ${t.period_end
+          ${t.period_end && t.period !== "day"
             ? html`<span class="end muted"
                 >${this._t("until", this._fmtDate(t.period_end))}</span
               >`
@@ -363,6 +450,8 @@ class HausarbeitTargetsCard extends LitElement {
     try {
       const d = new Date(iso);
       if (isNaN(d.getTime())) return iso;
+      // period_end ist exklusiv (Mitternacht danach): letzten Tag der Periode zeigen.
+      d.setTime(d.getTime() - 1000);
       const locale = DATE_LOCALE[langOf(this._hass)] || "de-DE";
       return d.toLocaleDateString(locale, {
         day: "2-digit",
@@ -456,7 +545,17 @@ customElements.define("hausarbeit-targets-card", HausarbeitTargetsCard);
 // --------------------------------------------------------------------------- //
 class HausarbeitTargetsCardEditor extends LitElement {
   static get properties() {
-    return { hass: { attribute: false }, _config: { state: true } };
+    return { hass: { attribute: false }, _config: { state: true }, _persons: { state: true } };
+  }
+
+  // Personen für die Auswahl laden; ohne Antwort bleibt die eingetragene ID stehen.
+  async firstUpdated() {
+    try {
+      const res = await this.hass.connection.sendMessagePromise({ type: WS_PERSONS });
+      this._persons = res.persons || [];
+    } catch (err) {
+      this._persons = [];
+    }
   }
 
   setConfig(config) {
@@ -491,6 +590,10 @@ class HausarbeitTargetsCardEditor extends LitElement {
 
   render() {
     if (!this._config) return html``;
+    const person = this._config.person || "";
+    const persons = [...(this._persons || [])];
+    if (person && !persons.some((p) => p.id === person))
+      persons.push({ id: person, name: person });
     return html`
       <div class="form">
         <label>
@@ -517,13 +620,15 @@ class HausarbeitTargetsCardEditor extends LitElement {
         </label>
         <label>
           ${this._t("ed_person_filter")}
-          <input
-            type="text"
-            data-key="person"
-            .value=${this._config.person || ""}
-            @input=${this._valueChanged}
-            placeholder=${this._t("ed_person_placeholder")}
-          />
+          <select data-key="person" @change=${this._valueChanged}>
+            <option value="" ?selected=${!person}>${this._t("ed_opt_all")}</option>
+            ${persons.map(
+              (p) =>
+                html`<option value=${p.id} ?selected=${p.id === person}>
+                  ${p.name}
+                </option>`
+            )}
+          </select>
         </label>
       </div>
     `;

@@ -163,3 +163,23 @@ async def test_not_ready_without_entry(hass, hass_ws_client):
     res = await _call(client, type="hausarbeit/persons")
     assert not res["success"]
     assert res["error"]["code"] == "not_ready"
+
+
+async def test_tasks_carry_last_done(setup_integration, hass, hass_ws_client):
+    """Die Claim-Karte zeigt je Aufgabe, wann und von wem sie zuletzt erledigt wurde."""
+    _entry, coordinator = setup_integration
+    p1 = coordinator.add_person("Anna")
+    p2 = coordinator.add_person("Ben")
+    done = coordinator.add_task("Spülen")
+    never = coordinator.add_task("Fegen")
+    coordinator.log_execution(p2["id"], done["id"], ts="2026-10-02T09:00:00+00:00")
+    coordinator.log_execution(p1["id"], done["id"], ts="2026-10-01T09:00:00+00:00")
+    client = await _ws(hass, hass_ws_client)
+
+    res = await _call(client, type="hausarbeit/tasks")
+    tasks = {t["id"]: t for t in res["result"]["tasks"]}
+    assert tasks[done["id"]]["last_done"]["person_name"] == "Ben"
+    assert tasks[done["id"]]["last_done"] == coordinator.last_done(done["id"])
+    assert tasks[never["id"]]["last_done"] is None
+    # Der Zusatz gehört nur in die Antwort, nicht in den gespeicherten Datensatz.
+    assert "last_done" not in coordinator.store.get_task(done["id"])

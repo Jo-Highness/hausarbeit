@@ -17,14 +17,15 @@
 // hui-masonry-view / ha-card) is available, then read html/css from it.
 async function _haInit() {
   let LitElement;
-  for (let _i = 0; _i < 600 && !LitElement; _i++) {
+  for (let _i = 0; !LitElement; _i++) {
     for (const n of ["ha-panel-lovelace", "hui-masonry-view", "ha-card"]) {
       const el = customElements.get(n);
       const proto = el && Object.getPrototypeOf(el);
       if (proto && proto.prototype && typeof proto.prototype.html === "function") { LitElement = proto; break; }
     }
-    if (!LitElement) await new Promise((r) => setTimeout(r, 50));
+    if (!LitElement) await new Promise((r) => setTimeout(r, _i < 600 ? 50 : 1000));
   }
+  if (customElements.get("hausarbeit-stats-card")) return;
   const html = LitElement.prototype.html;
   const css = LitElement.prototype.css;
 
@@ -42,7 +43,7 @@ const STRINGS = {
     view_group: "Ansicht wählen",
     ranking: "Ranking",
     tasks: "Aufgaben",
-    load_error: "Statistik konnte nicht geladen werden.",
+    load_error: "Statistik konnte nicht geladen werden. Neuer Versuch läuft von selbst.",
     loading: "Lade …",
     no_data: "Keine Daten.",
     no_entries: "Keine Einträge im Zeitraum.",
@@ -73,7 +74,7 @@ const STRINGS = {
     view_group: "Select view",
     ranking: "Ranking",
     tasks: "Chores",
-    load_error: "Could not load statistics.",
+    load_error: "Could not load statistics. Retrying automatically.",
     loading: "Loading …",
     no_data: "No data.",
     no_entries: "No entries in this period.",
@@ -104,7 +105,7 @@ const STRINGS = {
     view_group: "Elegir vista",
     ranking: "Clasificación",
     tasks: "Tareas",
-    load_error: "No se pudieron cargar las estadísticas.",
+    load_error: "No se pudieron cargar las estadísticas. Se reintentará automáticamente.",
     loading: "Cargando …",
     no_data: "Sin datos.",
     no_entries: "Sin registros en este periodo.",
@@ -143,7 +144,139 @@ function translate(hass, key, args) {
   return typeof v === "function" ? v(...args) : v;
 }
 
-class HausarbeitStatsCard extends LitElement {
+// --- Datenabgleich (in allen drei Karten wortgleich halten, siehe Tests) ---- //
+// Lädt beim Einhängen, bei jeder Datenänderung und nach einer neuen Verbindung.
+// Ist Home Assistant noch nicht bereit (z. B. nach einem Neustart), wird von selbst
+// erneut versucht. Karten liefern _fetch() -> Rohdaten und _apply(rohdaten).
+const RETRY_MS = [2000, 5000, 10000, 30000];
+const liveData = (Base) =>
+  class extends Base {
+    static get properties() {
+      return { _error: { state: true }, _loading: { state: true } };
+    }
+
+    constructor() {
+      super();
+      this._error = null;
+      this._loading = true;
+      this._loaded = false;
+      this._live = null;
+      this._loadSeq = 0;
+    }
+
+    connectedCallback() {
+      super.connectedCallback();
+      this._startLive();
+    }
+
+    disconnectedCallback() {
+      super.disconnectedCallback();
+      this._stopLive();
+    }
+
+    _startLive() {
+      const conn = this._hass && this._hass.connection;
+      if (!conn || !this.isConnected) return;
+      if (this._live && this._live.conn === conn) return;
+      this._stopLive();
+      const live = { conn, unsub: null, tries: 0, run: 0 };
+      // Nach einer Unterbrechung ist das alte Abo hinfällig: neu abonnieren und laden.
+      live.onReady = () => {
+        live.unsub = null;
+        live.tries = 0;
+        this._sync(live);
+      };
+      if (conn.addEventListener) conn.addEventListener("ready", live.onReady);
+      this._live = live;
+      this._sync(live);
+    }
+
+    _stopLive() {
+      const live = this._live;
+      if (!live) return;
+      this._live = null;
+      clearTimeout(live.retry);
+      clearTimeout(live.reload);
+      if (live.conn.removeEventListener)
+        live.conn.removeEventListener("ready", live.onReady);
+      this._dropSub(live.unsub);
+    }
+
+    _dropSub(unsub) {
+      if (!unsub) return;
+      try {
+        Promise.resolve(unsub()).catch(() => {});
+      } catch (e) {
+        /* Verbindung schon weg */
+      }
+    }
+
+    async _sync(live = this._live) {
+      if (!live || this._live !== live) return;
+      clearTimeout(live.retry);
+      const run = ++live.run;
+      const ok = await Promise.all([this._attach(live, run), this._loadData()]);
+      if (this._live !== live || live.run !== run) return;
+      if (ok[0] && ok[1]) {
+        live.tries = 0;
+        return;
+      }
+      const wait = RETRY_MS[Math.min(live.tries++, RETRY_MS.length - 1)];
+      live.retry = setTimeout(() => this._sync(live), wait);
+    }
+
+    async _attach(live, run) {
+      if (live.unsub) return true;
+      try {
+        const unsub = await live.conn.subscribeMessage(
+          () => this._scheduleReload(),
+          { type: WS_SUBSCRIBE },
+          { resubscribe: false }
+        );
+        if (this._live !== live || live.run !== run || live.unsub) {
+          this._dropSub(unsub);
+          return true;
+        }
+        live.unsub = unsub;
+        return true;
+      } catch (err) {
+        return false;
+      }
+    }
+
+    // Mehrere Änderungen kurz sammeln, dann einmal neu laden.
+    _scheduleReload() {
+      const live = this._live;
+      if (!live || live.reload) return;
+      live.reload = setTimeout(() => {
+        live.reload = null;
+        this._sync(live);
+      }, 400);
+    }
+
+    async _loadData() {
+      if (!this._hass) return true;
+      const seq = ++this._loadSeq;
+      this._loading = true;
+      try {
+        const data = await this._fetch(this._hass.connection);
+        if (seq !== this._loadSeq) return true; // von neuerer Anfrage überholt
+        this._apply(data);
+        this._error = null;
+        this._loaded = true;
+        return true;
+      } catch (err) {
+        if (seq !== this._loadSeq) return true;
+        this._error = this._t("load_error");
+        return false;
+      } finally {
+        if (seq === this._loadSeq) this._loading = false;
+      }
+    }
+  };
+// --- Ende Datenabgleich ---------------------------------------------------- //
+
+class HausarbeitStatsCard extends liveData(LitElement) {
   static get properties() {
     return {
       hass: { attribute: false },
@@ -151,8 +284,6 @@ class HausarbeitStatsCard extends LitElement {
       _stats: { state: true },
       _days: { state: true },
       _view: { state: true },
-      _error: { state: true },
-      _loading: { state: true },
     };
   }
 
@@ -161,15 +292,11 @@ class HausarbeitStatsCard extends LitElement {
     this._stats = null;
     this._days = 90;
     this._view = "ranking";
-    this._error = null;
-    this._loading = true;
-    this._unsub = null;
-    this._loaded = false;
-    this._reloadTimer = null;
   }
 
   setConfig(config) {
     this._config = { ...config };
+    const before = this._days;
     this._days = Number(config.days) > 0 ? Number(config.days) : 90;
     // Default-Zeitraum auf die nächstliegende erlaubte Stufe bringen.
     if (!RANGE_OPTIONS.includes(this._days)) {
@@ -180,6 +307,7 @@ class HausarbeitStatsCard extends LitElement {
     if (config.default_view === "tasks" || config.default_view === "ranking") {
       this._view = config.default_view;
     }
+    if (this._loaded && this._days !== before) this._sync();
   }
 
   static getStubConfig() {
@@ -194,13 +322,13 @@ class HausarbeitStatsCard extends LitElement {
     return 6;
   }
 
+  getGridOptions() {
+    return { columns: 12, min_columns: 6 };
+  }
+
   set hass(hass) {
-    const first = this._hass === undefined;
     this._hass = hass;
-    if (first && hass) {
-      this._subscribe();
-      this._loadData();
-    }
+    this._startLive();
   }
 
   get hass() {
@@ -211,76 +339,18 @@ class HausarbeitStatsCard extends LitElement {
     return translate(this._hass, key, args);
   }
 
-  connectedCallback() {
-    super.connectedCallback();
-    if (this._hass && !this._unsub) {
-      this._subscribe();
-      if (!this._loaded) this._loadData();
-    }
+  _fetch(conn) {
+    return conn.sendMessagePromise({ type: WS_STATS, days: this._days });
   }
 
-  disconnectedCallback() {
-    super.disconnectedCallback();
-    this._cleanupSub();
-    if (this._reloadTimer) {
-      clearTimeout(this._reloadTimer);
-      this._reloadTimer = null;
-    }
-  }
-
-  async _subscribe() {
-    if (!this._hass || this._unsub) return;
-    try {
-      this._unsub = await this._hass.connection.subscribeMessage(
-        () => this._scheduleReload(),
-        { type: WS_SUBSCRIBE }
-      );
-    } catch (err) {
-      this._unsub = null;
-    }
-  }
-
-  _cleanupSub() {
-    if (this._unsub) {
-      try {
-        this._unsub();
-      } catch (e) {
-        /* ignore */
-      }
-      this._unsub = null;
-    }
-  }
-
-  _scheduleReload() {
-    if (this._reloadTimer) return;
-    this._reloadTimer = setTimeout(() => {
-      this._reloadTimer = null;
-      this._loadData();
-    }, 400);
-  }
-
-  async _loadData() {
-    if (!this._hass) return;
-    this._loading = true;
-    try {
-      const res = await this._hass.connection.sendMessagePromise({
-        type: WS_STATS,
-        days: this._days,
-      });
-      this._stats = res || null;
-      this._error = null;
-      this._loaded = true;
-    } catch (err) {
-      this._error = this._t("load_error");
-    } finally {
-      this._loading = false;
-    }
+  _apply(stats) {
+    this._stats = stats || null;
   }
 
   _setDays(d) {
     if (this._days === d) return;
     this._days = d;
-    this._loadData();
+    this._sync();
   }
 
   _setView(v) {
@@ -335,9 +405,12 @@ class HausarbeitStatsCard extends LitElement {
 
           ${this._error
             ? html`<div class="error" role="alert">${this._error}</div>`
-            : this._loading && !this._loaded
-            ? html`<div class="hint">${this._t("loading")}</div>`
-            : this._renderStats()}
+            : ""}
+          ${this._loaded
+            ? this._renderStats()
+            : this._error
+            ? ""
+            : html`<div class="hint">${this._t("loading")}</div>`}
         </div>
       </ha-card>
     `;
@@ -587,17 +660,34 @@ class HausarbeitStatsCard extends LitElement {
         color: var(--secondary-text-color);
         font-weight: 600;
       }
+      table.grid th:first-child,
       table.grid th[scope="row"] {
         text-align: left;
         font-weight: 600;
       }
-      table.grid td.sum,
       table.grid td.sum {
         font-weight: 700;
       }
       table.compact th,
       table.compact td {
         padding: 5px 8px;
+      }
+      table.grid th:first-child {
+        padding-left: 0;
+      }
+      /* Auf dem Handy passen alle Spalten ohne Querscrollen. */
+      @media (max-width: 500px) {
+        table.compact {
+          font-size: 0.8em;
+        }
+        table.compact th,
+        table.compact td {
+          padding: 5px 3px;
+        }
+        table.compact th[scope="row"] {
+          white-space: normal;
+          overflow-wrap: anywhere;
+        }
       }
       .hint {
         padding: 12px 0;

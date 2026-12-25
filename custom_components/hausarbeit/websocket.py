@@ -91,7 +91,9 @@ def ws_persons(hass, connection, msg) -> None:
 def ws_tasks(hass, connection, msg) -> None:
     coord = _require(hass, connection, msg)
     if coord:
-        connection.send_result(msg["id"], {"tasks": coord.store.tasks})
+        last = coord.last_done_all()
+        tasks = [{**task, "last_done": last.get(task[F_ID])} for task in coord.store.tasks]
+        connection.send_result(msg["id"], {"tasks": tasks})
 
 
 @websocket_api.websocket_command({vol.Required("type"): WS_TARGETS})

@@ -82,7 +82,7 @@ entfernt deren Soll-Vorgaben, das Ausfuehrungs-Log bleibt als Rohdaten erhalten
   Periode, on_track) werden stuendlich und damit auch zu lokaler Mitternacht neu berechnet.
   Entitaetsnamen und Einheit sind uebersetzt (translation_key).
 - **FR12 WebSocket-API** (fuer Karten und Export) mit den Kommandos `hausarbeit/persons`,
-  `/tasks`, `/targets` (mit Auswertung), `/log` (Filter Person/Aufgabe, Limit 1..100000,
+  `/tasks` (je Aufgabe mit `last_done`), `/targets` (mit Auswertung), `/log` (Filter Person/Aufgabe, Limit 1..100000,
   Default 100, neueste zuerst, Namen angereichert, Gesamtzahl), `/stats` (Parameter days),
   `/log_execution`, `/delete_execution`, `/subscribe` (Push "updated" bei jeder
   Datenaenderung). Ohne eingerichteten Haushalt: Fehler "not_ready". Lesen/Loggen darf
@@ -94,12 +94,17 @@ entfernt deren Soll-Vorgaben, das Ausfuehrungs-Log bleibt als Rohdaten erhalten
   - Claim-Karte: Person waehlen (Chip), Aufgabe antippen = loggen; bei nur einer Person
     genuegt der Aufgabenklick; optional Datum/Zeit + Notiz zum Nachtragen; Undo der
     zuletzt geloggten Ausfuehrung; Optionen: Titel, Personen-/Aufgabenfilter, show_note,
-    Spaltenzahl.
+    Spaltenzahl, show_last_done. Kachel zeigt "zuletzt erledigt" (Zeitpunkt, Person).
+    Doppeltippen loggt nur einmal; Zeitpunkte in der Zukunft werden abgewiesen. Mit dem
+    angemeldeten HA-Benutzer verknuepfte Person (person.*) ist vorgewaehlt. Aufklappbare
+    Liste der letzten 8 Eintraege mit zweistufigem Loeschen (Rechte wie `/delete_execution`).
   - Stats-Karte: Ranking und Aufschluesselung je Aufgabe, Zeitraum umschaltbar
     (7/30/90 Tage), Startansicht ranking|tasks.
   - Targets-Karte: Fortschrittsbalken je Soll-Vorgabe der laufenden Periode; Filter
-    Person und Periode.
-  Alle Karten aktualisieren sich live ueber subscribe und erscheinen im Kartenwaehler.
+    Person und Periode. Endedatum = letzter Tag der Periode. Warnfarbe erst, wenn fuer
+    den verstrichenen Anteil der Periode eine ganze Erledigung fehlt.
+  Alle Karten aktualisieren sich live ueber subscribe, laden nach Verbindungsabbruch neu,
+  wiederholen fehlgeschlagene Abrufe selbsttaetig und erscheinen im Kartenwaehler.
 - **FR14 Mehrsprachigkeit**: Backend-Uebersetzungen (Config-/Optionsdialog) und Karten
   in Deutsch, Englisch, Spanisch; Karten folgen der HA-Nutzersprache (Fallback EN → DE).
 - **FR15 Branding**: Icon/Logo werden von der Integration selbst mitgeliefert (hell/dunkel).

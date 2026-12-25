@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Claim card: every task tile shows when and by whom it was last done (can be turned off
+  with `show_last_done: false`). `hausarbeit/tasks` returns `last_done` for this.
+- Claim card: collapsible **Recent entries** with a two-step delete button, so a wrong tap can still
+  be corrected after the undo message is gone (admins: all entries, others: their own).
+- Claim card: the person linked to the logged-in Home Assistant user is preselected.
+- Targets card editor: choose the person from a list instead of typing its ID.
+
+### Changed
+
+- Targets card: red/orange now appears only once a whole completion is overdue. A weekly
+  target is no longer red from Monday 00:00. The `im_soll` attribute and `on_track` are
+  unchanged.
+- Statistics card: the totals table fits on a phone without scrolling sideways.
+
+### Fixed
+
+- Double-tapping a task logged it twice. The tile now confirms with a check mark and
+  ignores further taps for 1.5 seconds.
+- Cards stayed on an error (or claimed there were no people) when Home Assistant was still
+  starting, and could show stale data after a lost connection. They now retry and reload
+  on their own, and keep showing the last data meanwhile.
+- Targets card showed the day *after* the period as its end ("by 28 Dec" for a week ending
+  on the 27th) and "2× more per day" instead of "2× more today".
+- Cards subscribed twice on load and never released the second subscription.
+- Backfilling a time in the future is rejected on the claim card.
+- Filter and period changes in the card editor now update the preview immediately.
+- Long task names no longer push the task grid beyond the card.
+
 ## [0.2.0] – 2026-10-16
 
 > Minimum Home Assistant version is now **2025.2.0**. See "Upgrading to 0.2.0" in the README.

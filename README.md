@@ -147,7 +147,10 @@ card picker ("Hausarbeit …"). All options can also be set in the visual card e
 ### `hausarbeit-claim-card` – log a chore
 
 Pick a person, tap a chore. Optional date/time to backfill, optional note, undo for the
-last entry.
+last entry. Each tile shows when and by whom the chore was last done. **Recent entries**
+lists the last eight entries and lets you delete wrong ones (see [Permissions](#permissions)).
+If a person is linked to a `person.*` entity, they are preselected when logged in with
+that Home Assistant user.
 
 ```yaml
 type: custom:hausarbeit-claim-card
@@ -158,6 +161,7 @@ tasks:                    # optional: only these tasks
   - tsk_11aa22bb
 show_note: true           # optional: show the note field (default false)
 columns: 3                # optional: number of task button columns (default 3)
+show_last_done: true      # optional: show when and by whom it was last done (default true)
 ```
 
 ### `hausarbeit-stats-card` – statistics & ranking
@@ -178,8 +182,12 @@ person: per_ab12cd34      # optional: only this person's targets
 period: week              # optional: day | week | month
 ```
 
+The bar turns orange or red once a whole completion is overdue for the elapsed part of
+the period.
+
 The cards talk to the integration through its WebSocket API and update live; they do
-not need any entity configuration.
+not need any entity configuration. If Home Assistant is restarting, they retry on their
+own.
 
 ## Entities
 
@@ -393,7 +401,7 @@ The cards use these commands; you can use them for exports or your own tools.
 | Type | Purpose |
 |---|---|
 | `hausarbeit/persons` | all people |
-| `hausarbeit/tasks` | all tasks |
+| `hausarbeit/tasks` | all tasks, each with `last_done` (`person_id`, `person_name`, `ts`) or `null` |
 | `hausarbeit/targets` | targets incl. actual / remaining / % / on pace |
 | `hausarbeit/log` | execution log, newest first; optional `person_id`, `task_id`, `limit` (1–100000, default 100) |
 | `hausarbeit/stats` | ranking, per-task breakdown, time windows; optional `days` |

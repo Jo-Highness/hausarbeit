@@ -539,6 +539,23 @@ class HausarbeitCoordinator:
             "targets": self.evaluate_targets(),
         }
 
+    def last_done_all(self) -> dict[str, dict]:
+        """Zuletzt-erledigt-Info aller Aufgaben in einem Durchlauf (für die Karten)."""
+        latest: dict[str, tuple[datetime, dict]] = {}
+        for ex in self.store.executions:
+            ts = parse_ts(ex.get(F_TIMESTAMP, ""))
+            task_id = ex.get(F_TASK_ID)
+            if ts is not None and (task_id not in latest or ts > latest[task_id][0]):
+                latest[task_id] = (ts, ex)
+        return {
+            task_id: {
+                F_PERSON_ID: ex.get(F_PERSON_ID),
+                "person_name": self.person_name(ex.get(F_PERSON_ID)),
+                F_TIMESTAMP: ex.get(F_TIMESTAMP),
+            }
+            for task_id, (_ts, ex) in latest.items()
+        }
+
     def last_done(self, task_id: str) -> dict | None:
         """Zuletzt-erledigt-Info für eine Aufgabe (Person + Zeitpunkt)."""
         latest: dict | None = None

@@ -147,7 +147,11 @@ Karteneditor setzen.
 ### `hausarbeit-claim-card` – Erledigung melden
 
 Person wählen, Aufgabe antippen. Optional Datum/Uhrzeit zum Nachtragen, optionale Notiz,
-Rückgängig für den letzten Eintrag.
+Rückgängig für den letzten Eintrag. Jede Kachel zeigt, wann und von wem die Aufgabe zuletzt
+erledigt wurde. **Letzte Einträge** listet die letzten acht Einträge; falsche lassen sich
+dort löschen (siehe [Berechtigungen](#berechtigungen)). Ist eine Person mit einer
+`person.*`-Entität verknüpft, ist sie bei Anmeldung mit diesem Home-Assistant-Benutzer
+vorgewählt.
 
 ```yaml
 type: custom:hausarbeit-claim-card
@@ -158,6 +162,7 @@ tasks:                      # optional: nur diese Aufgaben
   - tsk_11aa22bb
 show_note: true             # optional: Notizfeld anzeigen (Standard false)
 columns: 3                  # optional: Spalten der Aufgaben-Buttons (Standard 3)
+show_last_done: true        # optional: zeigen, wann und von wem zuletzt erledigt (Standard true)
 ```
 
 ### `hausarbeit-stats-card` – Statistik & Ranking
@@ -178,8 +183,12 @@ person: per_ab12cd34        # optional: nur Vorgaben dieser Person
 period: week                # optional: day | week | month
 ```
 
+Der Balken wird orange oder rot, sobald für den verstrichenen Teil der Periode eine ganze
+Erledigung fehlt.
+
 Die Karten sprechen über die WebSocket-API mit der Integration und aktualisieren sich
-live; Entitäten müssen nicht konfiguriert werden.
+live; Entitäten müssen nicht konfiguriert werden. Startet Home Assistant gerade neu,
+versuchen sie es von selbst erneut.
 
 ## Entitäten
 
@@ -396,7 +405,7 @@ verwenden.
 | Typ | Zweck |
 |---|---|
 | `hausarbeit/persons` | alle Personen |
-| `hausarbeit/tasks` | alle Aufgaben |
+| `hausarbeit/tasks` | alle Aufgaben, jeweils mit `last_done` (`person_id`, `person_name`, `ts`) oder `null` |
 | `hausarbeit/targets` | Soll-Vorgaben inkl. Ist / Rest / % / im Plan |
 | `hausarbeit/log` | Ausführungs-Log, neueste zuerst; optional `person_id`, `task_id`, `limit` (1–100000, Standard 100) |
 | `hausarbeit/stats` | Ranking, Aufschlüsselung je Aufgabe, Zeitfenster; optional `days` |
