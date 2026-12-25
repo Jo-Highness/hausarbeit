@@ -1,7 +1,7 @@
 # Hausarbeit-Tracker — a local household-chore tracker (who did which chore, and when)
 
 **Repo:** https://github.com/Jo-Highness/hausarbeit
-**License:** MIT · **Minimum Home Assistant:** 2025.2 · **Current version:** 0.2.0
+**License:** MIT · **Minimum Home Assistant:** 2025.2 · **Current version:** 0.3.0
 
 <!-- IMAGE: hero/logo — insert custom_components/hausarbeit/brand/logo.png here (center, ~460px wide) -->
 

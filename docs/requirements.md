@@ -1,7 +1,7 @@
 # Requirements — Hausarbeit-Tracker (Clean-Room)
 
 > Code-unabhaengiges Anforderungsdokument (WAS/WARUM). Ziel: die Integration laesst sich
-> allein hieraus als Greenfield neu bauen. Stand: v0.2.0 (2026-10). Bezug: README,
+> allein hieraus als Greenfield neu bauen. Stand: v0.3.0 (2026-12). Bezug: README,
 > CHANGELOG, HACS-Readiness-Kampagne.
 
 ## 1. Zweck

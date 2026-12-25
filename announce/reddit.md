@@ -23,7 +23,7 @@ No cloud, no external calls — data stays in Home Assistant's own storage.
 **Honest caveats:** it's an early **0.x** release, and it's a *tracker*: it records and
 reports chores but does **not** assign or enforce them. Docs in English and German.
 
-Min HA **2025.2**, MIT licensed, currently **v0.2.0**. Install via HACS as a custom
+Min HA **2025.2**, MIT licensed, currently **v0.3.0**. Install via HACS as a custom
 repository (once it's accepted into the default store, that step goes away).
 
 Repo: https://github.com/Jo-Highness/hausarbeit

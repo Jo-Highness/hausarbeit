@@ -14,7 +14,7 @@ from typing import Final
 # --------------------------------------------------------------------------- #
 DOMAIN: Final = "hausarbeit"
 NAME: Final = "Hausarbeit-Tracker"
-VERSION: Final = "0.2.0"  # muss mit manifest.json übereinstimmen (Frontend-Cache-Bust)
+VERSION: Final = "0.3.0"  # muss mit manifest.json übereinstimmen (Frontend-Cache-Bust)
 MANUFACTURER: Final = "hausarbeit"
 MODEL: Final = "Haushalt"
 

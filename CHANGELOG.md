@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] – 2026-12-25
+
 ### Added
 
 - Claim card: every task tile shows when and by whom it was last done (can be turned off
@@ -212,7 +214,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Raw data export** of the execution log via the WebSocket API.
 - German translations and documentation (README, HACS info).
 
-[Unreleased]: https://github.com/Jo-Highness/hausarbeit/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Jo-Highness/hausarbeit/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Jo-Highness/hausarbeit/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Jo-Highness/hausarbeit/compare/v0.1.5...v0.2.0
 [0.1.5]: https://github.com/Jo-Highness/hausarbeit/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/Jo-Highness/hausarbeit/compare/v0.1.3...v0.1.4
