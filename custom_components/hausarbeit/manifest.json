@@ -1,10 +1,20 @@
 {
   "domain": "hausarbeit",
   "name": "Hausarbeit-Tracker",
-  "after_dependencies": ["frontend"],
-  "codeowners": ["@Jo-Highness"],
+  "after_dependencies": [
+    "frontend"
+  ],
+  "categories": [
+    "productivity_information.calendars_todos"
+  ],
+  "codeowners": [
+    "@Jo-Highness"
+  ],
   "config_flow": true,
-  "dependencies": ["http", "websocket_api"],
+  "dependencies": [
+    "http",
+    "websocket_api"
+  ],
   "documentation": "https://github.com/Jo-Highness/hausarbeit",
   "integration_type": "service",
   "iot_class": "calculated",
